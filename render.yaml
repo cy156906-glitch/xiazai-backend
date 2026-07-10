@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: xiazai
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: MEDIADOWNLOADER_MODE
+        value: server
+      - key: YT_DLP_BIN
+        value: yt-dlp
+      - key: PYTHONUNBUFFERED
+        value: "1"
