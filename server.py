@@ -580,6 +580,16 @@ class Handler(BaseHTTPRequestHandler):
             if not target:
                 self.send_json({"error": "缺少 url 参数"}, 400)
                 return
+            # 抖音短链先走专用解析器（v.douyin.com 短链 yt-dlp 经常无法直接识别）
+            douyin_title = ""
+            if is_douyin_url(target):
+                try:
+                    parsed_dy = resolve_douyin_direct(target)
+                    target = parsed_dy.get("url") or target
+                    douyin_title = parsed_dy.get("title") or ""
+                except Exception as exc:
+                    # 解析失败时回落 yt-dlp（不要直接 400）
+                    print(f"[parse] douyin pre-parse failed: {exc}", flush=True)
             try:
                 info = web_parse_info(target)
             except subprocess.TimeoutExpired:
