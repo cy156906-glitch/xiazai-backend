@@ -141,6 +141,40 @@ def _follow_short_url(url, max_hops=8, timeout=15):
     return current
 
 
+def _parse_douyin_via_service(share_or_url, timeout=45):
+    """Resolve a Douyin share text / short URL into a real (unwatermarked) video CDN URL
+    by delegating to the dedicated xiazai-douyin service. Returns the URL or None."""
+    service = os.environ.get("DOUYIN_SERVICE_URL", "https://xiazai-douyin.onrender.com")
+    api = f"{service}/api/hybrid/video_data?minimal=true&url={urllib.parse.quote(share_or_url)}"
+    req = urllib.request.Request(api, headers={
+        "User-Agent": UA,
+        "Accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+    data = json.loads(body)
+    if data.get("code") != 200 or not data.get("data"):
+        return None
+    payload = data["data"]
+    videos = payload.get("video_data") or []
+    if not videos:
+        return None
+    # 选无水印的 (aweme_type=0) ，否则用第一个
+    target = next((v for v in videos if v.get("aweme_type") in (0, None)), videos[0])
+    bit_rates = target.get("bit_rate") or []
+    if not bit_rates:
+        return None
+    # 选无水印 (is_h265=False、play_addr 优先) ，取最高 bit_rate
+    bit_rates_sorted = sorted(bit_rates, key=lambda b: -(b.get("bit_rate") or 0))
+    for br in bit_rates_sorted:
+        url_list = (br.get("play_addr") or {}).get("url_list") or []
+        for u in url_list:
+            if u:
+                # 抖音视频 URL 把 playwm 改成 play 拿无水印
+                return u.replace("playwm", "play", 1)
+    return None
+
+
 def normalize_cookie_list(raw_cookies):
     if isinstance(raw_cookies, str):
         try:
@@ -618,12 +652,22 @@ class Handler(BaseHTTPRequestHandler):
             if not target:
                 self.send_json({"error": "缺少 url 参数"}, 400)
                 return
-            # 抖音短链 (v.douyin.com/xxx) 走一次手动跳转拿到真实 web URL 再交给 yt-dlp
-            if re.search(r"https?://v\.douyin\.com/", target, re.I):
+            # 抖音：调专门的 xiazai-douyin 解析服务拿真实 CDN URL
+            # (v.douyin.com 短链 + 抖音网页 IP 池风控都用这个)
+            if re.search(r"https?://(v|www)\.?(iesdouyin|douyin)\.com/", target, re.I):
                 try:
-                    target = _follow_short_url(target)
+                    real = _parse_douyin_via_service(target)
+                    if real:
+                        target = real
+                    else:
+                        # 服务没拿到，回落 urllib 跟短链跳转
+                        target = _follow_short_url(target)
                 except Exception as exc:
-                    print(f"[parse] douyin short-link follow failed: {exc}", flush=True)
+                    print(f"[parse] douyin service failed: {exc}", flush=True)
+                    try:
+                        target = _follow_short_url(target)
+                    except Exception:
+                        pass
             try:
                 info = web_parse_info(target)
             except subprocess.TimeoutExpired:
