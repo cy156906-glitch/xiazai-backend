@@ -8,6 +8,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
+import urllib.error
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -101,6 +103,42 @@ def set_task(task_id, **updates):
 def get_task(task_id):
     with tasks_lock:
         return dict(tasks.get(task_id, {"status": "idle"}))
+
+
+def _follow_short_url(url, max_hops=8, timeout=15):
+    """Follow HTTP redirects on short-link services (e.g. v.douyin.com) and return the final URL.
+    Uses HEAD when supported, falls back to a tiny ranged GET. Does not download the body."""
+    current = url
+    visited = set()
+    for _ in range(max_hops):
+        if current in visited:
+            break
+        visited.add(current)
+        req = urllib.request.Request(current, method="GET", headers={
+            "User-Agent": UA,
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        })
+        # Range: 0-0 forces a 1-byte response so we don't pull megabytes
+        req.add_header("Range", "bytes=0-0")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                # urlopen follows redirects by default; final URL is resp.geturl()
+                final = resp.geturl() or current
+                if final != current and re.search(r"https?://(www\.)?douyin\.com/", final, re.I):
+                    return final
+                # Sometimes the redirect chain ends at a non-douyin host; if so return the resolved URL
+                if final != current:
+                    return final
+                return final
+        except urllib.error.HTTPError as exc:
+            # 403/405 to HEAD-like request: try the Location header from the error response
+            location = exc.headers.get("Location") if exc.headers else None
+            if location and location != current:
+                current = urllib.parse.urljoin(current, location)
+                continue
+            raise
+    return current
 
 
 def normalize_cookie_list(raw_cookies):
@@ -580,16 +618,12 @@ class Handler(BaseHTTPRequestHandler):
             if not target:
                 self.send_json({"error": "缺少 url 参数"}, 400)
                 return
-            # 抖音短链先走专用解析器（v.douyin.com 短链 yt-dlp 经常无法直接识别）
-            douyin_title = ""
-            if is_douyin_url(target):
+            # 抖音短链 (v.douyin.com/xxx) 走一次手动跳转拿到真实 web URL 再交给 yt-dlp
+            if re.search(r"https?://v\.douyin\.com/", target, re.I):
                 try:
-                    parsed_dy = resolve_douyin_direct(target)
-                    target = parsed_dy.get("url") or target
-                    douyin_title = parsed_dy.get("title") or ""
+                    target = _follow_short_url(target)
                 except Exception as exc:
-                    # 解析失败时回落 yt-dlp（不要直接 400）
-                    print(f"[parse] douyin pre-parse failed: {exc}", flush=True)
+                    print(f"[parse] douyin short-link follow failed: {exc}", flush=True)
             try:
                 info = web_parse_info(target)
             except subprocess.TimeoutExpired:
